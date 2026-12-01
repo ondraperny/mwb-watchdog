@@ -27,10 +27,12 @@ MWB Keepalive reads the list of PCs from MWB's settings, so when you add a PC, t
 
 ## How it works
 
-Every 2 seconds it asks MWB, through MWB's own settings pipe (the one PowerToys Settings uses), which PCs are connected. It also checks that Windows still has an open MWB connection.
+Every 2 seconds it looks at Windows' list of TCP connections for MWB's port and works out which PC each connection goes to: by the PC's IP mapping, by its name lookup (which also gives its IPv6 addresses), or by its network card's MAC address. If there's only one other PC, any MWB connection counts as that PC.
+
+If a connection can't be matched to any PC, it leaves the PCs that have no connection of their own alone while that connection lasts, so it never resets a connection that may be working.
 
 For each PC that is not connected:
-1. It first gives MWB a few seconds to fix the drop itself. It leaves MWB alone while MWB reports "Resolving", "Connecting" or "Handshaking", or while MWB's pipe is busy with a reconnect.
+1. It first gives MWB a few seconds to fix the drop itself, and leaves MWB alone while MWB is still dialing that PC.
 2. It then knocks on that PC's MWB port. If there is no answer (the PC is off or asleep), it does nothing and knocks again 3 seconds later.
 3. If the PC answers, it tells MWB to reconnect, which is the same thing the hotkey does.
 
@@ -38,15 +40,21 @@ MWB's reconnect resets all of its connections, so reconnects are rate-limited pe
 
 It changes nothing in MWB's settings. It uses about 14 MB of memory (as shown in Task Manager) and about 0.1% of one CPU core.
 
-## Tested (Windows 11, PowerToys 0.100.2)
+## Tested (Windows 11)
 
-- **Wi-Fi outage of several minutes:** MWB marked the link "Error" and did not retry. MWB Keepalive reconnected it 11 s after Wi-Fi returned.
-- **Simulated sleep/wake:** MWB Keepalive forced a reconnect, and MWB was connected again 7 s later.
+- **Wi-Fi outage of several minutes** (PowerToys 0.100.2): MWB marked the link "Error" and did not retry. MWB Keepalive reconnected it 11 s after Wi-Fi returned.
+- **Simulated sleep/wake** (0.100.2): MWB Keepalive forced a reconnect, and MWB was connected again 7 s later.
 - **Manual reconnects** (hotkey or `--reconnect`): MWB Keepalive stays out of the way.
+- **PowerToys 0.102.3101, with and without *Use Service*:** MWB connected over IPv6 although the PCs are mapped by IPv4; MWB Keepalive matched the connections to the right PC.
+
+## PowerToys 0.102 and *Use Service*
+
+PowerToys 0.102 stores the security key differently when *Use Service* is on, and doesn't convert a key saved by an older version. MWB then starts without a key and never connects (its service-side log says "Missing or unsupported encrypted pairing key prefix"). To fix it, on each PC: copy the security key, turn *Use Service* on, then under *Connect* enter the same key and the other PC's name. The same applies the other way round: after turning *Use Service* off, enter the key again. See [PowerToys issue #51971](https://github.com/microsoft/PowerToys/issues/51971).
 
 ## Limitations
 
-- It relies on two PowerToys internals: the `MouseWithoutBorders/SettingsSync` pipe (methods `RequestMachineSocketStateAsync` and `Reconnect`) and, as a fallback, the reconnect event used by the hotkey. If a PowerToys update changes these, the tray icon turns red or the log shows errors, and MWB behaves as it did without MWB Keepalive.
+- It relies on one PowerToys internal: the reconnect event the Reconnect hotkey uses. If a PowerToys update changes it, reconnects fail with an error in the log, and MWB behaves as it would without MWB Keepalive. (Up to version 1.1 it also asked MWB for its state over MWB's settings pipe; PowerToys 0.102 restricted that pipe to PowerToys Settings.)
+- It can't see why a connection failed (for example a wrong security key), only that there is none.
 - MWB's retry timings are hard-coded and can't be changed in its settings (checked in the PowerToys v0.100.2 source).
 - Reconnecting isn't instant. MWB Keepalive waits about 5–10 seconds before stepping in, so MWB can fix quick drops itself. MWB's own reconnect then takes a few seconds; in testing it was about 8 s, mostly a slow name lookup through a VPN's DNS server.
 

@@ -6,6 +6,10 @@
 // hotkey is pressed. This program watches MWB and presses that "button" for you - but only
 // when the other PC is actually reachable.
 //
+// It sees MWB's connections in Windows' own TCP connection list and triggers a reconnect the
+// same way the Reconnect hotkey does. (Up to PowerToys 0.101 it asked MWB over its settings
+// pipe; since 0.102 that pipe only accepts the signed PowerToys Settings app.)
+//
 // Built by install.ps1 with the C# compiler that ships with Windows (.NET Framework 4.x),
 // so it is plain C# 5. Usage:
 //   MWBKeepalive.exe              run in the tray (what the scheduled task does)
@@ -20,7 +24,6 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
-using System.IO.Pipes;
 using System.Linq;
 using System.Net;
 using System.Net.NetworkInformation;
@@ -28,7 +31,6 @@ using System.Net.Sockets;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
-using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
@@ -37,16 +39,15 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("MWB Keepalive")]
 [assembly: AssemblyProduct("MWB Keepalive")]
 [assembly: AssemblyDescription("Keeps PowerToys Mouse Without Borders connected")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]
 
 namespace MwbKeepalive
 {
     static class Config
     {
         public const string MwbProcessName     = "PowerToys.MouseWithoutBorders";
-        public const string PipeName           = @"MouseWithoutBorders\SettingsSync";
-        // Same event the MWB hotkey / Command Palette "Reconnect" uses (fallback only).
+        // Same event the MWB Reconnect hotkey / Command Palette "Reconnect" uses.
         public const string ReconnectEventName = @"Local\PowerToysMWB-ReconnectEvent-b8d7c6a5-f4e3-2b1c-0a9d-8e7f6a5b4c3d";
         public const string MutexName          = @"Local\MWBKeepalive-SingleInstance";
         public const string TaskName           = "MWB Keepalive"; // scheduled task created by install.ps1
@@ -56,14 +57,12 @@ namespace MwbKeepalive
         public const int ProbeTimeoutMs     = 1000; // knock timeout
         public const int DisconnectGraceSec = 5;    // let MWB fix quick drops itself first
         public const int QuietSec           = 6;    // act only after MWB showed no reconnect activity this long
-        public const int InProgressMaxSec   = 40;   // "Resolving/Connecting/Handshaking" longer than this = stuck
-        public const int PipeBusyMaxSec     = 30;   // MWB's pipe is busy while it reconnects
+        public const int InProgressMaxSec   = 40;   // MWB dialing a PC for longer than this = stuck
         public const int StartupGraceSec    = 20;   // MWB reconnects by itself right after it starts
         public const int ResumeGapSec       = 20;   // loop pause longer than this = PC was asleep
         public const int ResumeSettleSec    = 5;    // wait for Wi-Fi after wake before acting
         public const int DnsRefreshSec      = 600;  // only for PCs without an IP mapping
         public const int ProcessCheckSec    = 15;   // listing processes is the costliest check, so do it rarely
-        public const int ConnectedCode      = 9;
         public const long MaxLogBytes       = 512 * 1024;
         public static readonly int[] BackoffSec = { 15, 30, 60, 120, 300 };
 
@@ -71,12 +70,6 @@ namespace MwbKeepalive
         public static readonly string AppDir       = Path.Combine(LocalAppData, "MWBKeepalive");
         public static readonly string LogFile      = Path.Combine(AppDir, "keepalive.log");
         public static readonly string SettingsFile = Path.Combine(LocalAppData, @"Microsoft\PowerToys\MouseWithoutBorders\settings.json");
-
-        static readonly string[] StatusNames = { "NA", "Resolving", "Connecting", "Handshaking", "Error", "ForceClosed", "InvalidKey", "Timeout", "SendError", "Connected" };
-        public static string StatusName(int code)
-        {
-            return code >= 0 && code < StatusNames.Length ? StatusNames[code] : "code " + code;
-        }
     }
 
     // ------------------------------------------------------------------ logging
@@ -187,89 +180,18 @@ namespace MwbKeepalive
         }
     }
 
-    // ---------------------------------------------------------------- MWB pipe
-    // JSON-RPC 2.0 over MWB's settings pipe (StreamJsonRpc, "Content-Length" framing).
-    // It serves one client at a time - the same channel PowerToys Settings uses.
+    // --------------------------------------------------------------------- MWB
     static class Mwb
     {
-        static int rpcId;
-
-        static object Call(string method, int timeoutMs)
-        {
-            using (var pipe = new NamedPipeClientStream(".", Config.PipeName, PipeDirection.InOut, PipeOptions.Asynchronous))
-            {
-                pipe.Connect(1000); // throws if MWB is not running or the pipe is busy
-                int id = Interlocked.Increment(ref rpcId);
-                byte[] body = Encoding.UTF8.GetBytes("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"method\":\"" + method + "\",\"params\":[]}");
-                byte[] head = Encoding.ASCII.GetBytes("Content-Length: " + body.Length + "\r\n\r\n");
-                pipe.Write(head, 0, head.Length);
-                pipe.Write(body, 0, body.Length);
-                pipe.Flush();
-
-                var received = new MemoryStream();
-                var buffer = new byte[16384];
-                DateTime deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
-                while (true)
-                {
-                    int left = (int)(deadline - DateTime.UtcNow).TotalMilliseconds;
-                    if (left <= 0) throw new TimeoutException("MWB did not answer '" + method + "' in time");
-                    Task<int> read = pipe.ReadAsync(buffer, 0, buffer.Length);
-                    if (!read.Wait(left)) throw new TimeoutException("MWB did not answer '" + method + "' in time");
-                    if (read.Result <= 0) throw new IOException("MWB closed the pipe");
-                    received.Write(buffer, 0, read.Result);
-
-                    byte[] all = received.ToArray();
-                    string headerText = Encoding.ASCII.GetString(all);
-                    int sep = headerText.IndexOf("\r\n\r\n", StringComparison.Ordinal);
-                    if (sep < 0) continue;
-                    Match m = Regex.Match(headerText.Substring(0, sep), @"Content-Length:\s*(\d+)", RegexOptions.IgnoreCase);
-                    if (!m.Success) throw new IOException("Bad reply from MWB");
-                    int length = int.Parse(m.Groups[1].Value);
-                    int start = sep + 4;
-                    if (all.Length - start < length) continue;
-
-                    var reply = Json.Parse(Encoding.UTF8.GetString(all, start, length));
-                    object error = Json.Get(reply, "error");
-                    if (error != null) throw new IOException("MWB error: " + (Json.Get(error, "message") ?? "unknown"));
-                    return Json.Get(reply, "result");
-                }
-            }
-        }
-
-        // Returns { PC name -> status code } for MWB's outgoing connections.
-        public static Dictionary<string, int> GetStates()
-        {
-            var states = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-            var list = Call("RequestMachineSocketStateAsync", 3000) as object[];
-            if (list != null)
-            {
-                foreach (object item in list)
-                {
-                    var name = Json.Get(item, "Name") as string;
-                    object status = Json.Get(item, "Status");
-                    if (!string.IsNullOrEmpty(name) && status != null) states[name] = Convert.ToInt32(status);
-                }
-            }
-            return states;
-        }
-
-        // Same as pressing the Reconnect hotkey.
+        // Same as pressing the Reconnect hotkey. The event belongs to PowerToys and also reaches
+        // MWB when it runs as a service (as SYSTEM).
         public static string Reconnect()
         {
-            string pipeError;
-            try { Call("Reconnect", 8000); return "pipe"; }
-            catch (Exception e) { pipeError = e.Message; }
-            try
-            {
-                EventWaitHandle handle;
-                if (EventWaitHandle.TryOpenExisting(Config.ReconnectEventName, out handle))
-                {
-                    using (handle) handle.Set();
-                    return "hotkey event";
-                }
-            }
-            catch { }
-            throw new Exception("could not trigger reconnect (" + pipeError + ")");
+            EventWaitHandle handle;
+            if (!EventWaitHandle.TryOpenExisting(Config.ReconnectEventName, out handle))
+                throw new Exception("MWB's reconnect event was not found - is Mouse Without Borders running?");
+            using (handle) handle.Set();
+            return "hotkey event";
         }
 
         public static string ProcessIds()
@@ -281,15 +203,71 @@ namespace MwbKeepalive
     }
 
     // ------------------------------------------------------------- network bits
+    sealed class Link
+    {
+        public string Address; // the other end, as Net.Key()
+        public bool Up;        // true = established, false = MWB is still dialing (SYN sent)
+    }
+
     static class Net
     {
-        // Established TCP connections on MWB's port, in or out (the OS's view).
-        public static int MwbLinkCount(int port)
+        // One spelling per address, so the same PC matches however Windows reports it
+        // (IPv4-mapped IPv6 -> IPv4, IPv6 without the "%interface" suffix).
+        public static string Key(IPAddress a)
         {
-            int n = 0;
+            if (a.AddressFamily == AddressFamily.InterNetworkV6 && a.IsIPv4MappedToIPv6) a = a.MapToIPv4();
+            return a.AddressFamily == AddressFamily.InterNetworkV6 ? new IPAddress(a.GetAddressBytes()).ToString() : a.ToString();
+        }
+
+        // MWB's TCP connections in Windows' connection list (IPv4 and IPv6), in or out.
+        public static List<Link> MwbLinks(int port)
+        {
+            var links = new List<Link>();
             foreach (TcpConnectionInformation c in IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpConnections())
-                if (c.State == TcpState.Established && (c.RemoteEndPoint.Port == port || c.LocalEndPoint.Port == port)) n++;
-            return n;
+            {
+                if (c.RemoteEndPoint.Port != port && c.LocalEndPoint.Port != port) continue;
+                if (c.State == TcpState.Established)
+                    links.Add(new Link { Address = Key(c.RemoteEndPoint.Address), Up = true });
+                else if (c.State == TcpState.SynSent && c.RemoteEndPoint.Port == port)
+                    links.Add(new Link { Address = Key(c.RemoteEndPoint.Address), Up = false });
+            }
+            return links;
+        }
+
+        [DllImport("iphlpapi.dll")] static extern int GetIpNetTable2(ushort family, out IntPtr table);
+        [DllImport("iphlpapi.dll")] static extern void FreeMibTable(IntPtr memory);
+
+        // Windows' neighbor (ARP / IPv6 neighbor) table: address -> network card (MAC) address.
+        // Lets an IPv6 connection be matched to a PC that is mapped by its IPv4 address.
+        public static Dictionary<string, string> NeighborMacs()
+        {
+            var result = new Dictionary<string, string>();
+            IntPtr table = IntPtr.Zero;
+            try
+            {
+                if (GetIpNetTable2(0 /* AF_UNSPEC */, out table) != 0 || table == IntPtr.Zero) return result;
+                int count = Marshal.ReadInt32(table);
+                const int FirstRow = 8, RowSize = 88; // MIB_IPNET_TABLE2 / MIB_IPNET_ROW2 layout
+                for (int i = 0; i < count; i++)
+                {
+                    IntPtr row = table + FirstRow + i * RowSize;
+                    int family = Marshal.ReadInt16(row);
+                    byte[] address;
+                    if (family == 2) { address = new byte[4]; Marshal.Copy(row + 4, address, 0, 4); }        // AF_INET
+                    else if (family == 23) { address = new byte[16]; Marshal.Copy(row + 8, address, 0, 16); } // AF_INET6
+                    else continue;
+                    int macLength = Marshal.ReadInt32(row + 72);
+                    int state = Marshal.ReadInt32(row + 76); // 0 unreachable, 1 incomplete: no usable MAC
+                    if (macLength < 6 || macLength > 32 || state < 2) continue;
+                    var mac = new byte[macLength];
+                    Marshal.Copy(row + 40, mac, 0, macLength);
+                    if (mac.All(b => b == 0) || mac.All(b => b == 0xFF)) continue;
+                    result[Key(new IPAddress(address))] = BitConverter.ToString(mac);
+                }
+            }
+            catch { }
+            finally { if (table != IntPtr.Zero) FreeMibTable(table); }
+            return result;
         }
 
         // A quick TCP "knock" on MWB's port: answers only if the PC is on and MWB runs there.
@@ -331,13 +309,20 @@ namespace MwbKeepalive
     {
         public bool? Connected;
         public bool? Reachable;
-        public int LastCode;
+        public bool Unclear;      // an MWB connection exists that could not be matched to a PC
+        public bool LinkLastTick; // a new connection must be seen twice in a row to count
         public DateTime Since, LastActivity;
         public DateTime LastProbe = DateTime.MinValue, NextTrigger = DateTime.MinValue;
         public DateTime? InProgressSince;
         public int Backoff;
 
         public PeerState(DateTime now) { Since = now; LastActivity = now; }
+    }
+
+    sealed class PeerLinks
+    {
+        public int Up, Dialing;
+        public bool Unclear;
     }
 
     sealed class DnsEntry
@@ -347,11 +332,95 @@ namespace MwbKeepalive
         public Task<IPAddress[]> Pending;
     }
 
+    // Which addresses belong to which PC, so a connection in Windows' list can be matched to a PC.
+    sealed class PeerBook
+    {
+        readonly bool blocking; // --status: look names up right away instead of in the background
+        readonly Dictionary<string, DnsEntry> dns = new Dictionary<string, DnsEntry>(StringComparer.OrdinalIgnoreCase);
+        readonly Dictionary<string, HashSet<string>> macs = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+
+        public PeerBook(bool blocking) { this.blocking = blocking; }
+
+        // Where to knock: the IP mapping if there is one, otherwise the name lookup.
+        public List<IPAddress> KnockAddresses(string peer, MwbSettings s)
+        {
+            List<IPAddress> mapped;
+            return s.Map.TryGetValue(peer, out mapped) ? mapped : Resolved(peer);
+        }
+
+        // Every address the PC is known by: IP mapping plus name lookup (which includes IPv6).
+        public HashSet<string> Known(string peer, MwbSettings s)
+        {
+            var set = new HashSet<string>();
+            List<IPAddress> mapped;
+            if (s.Map.TryGetValue(peer, out mapped)) foreach (IPAddress a in mapped) set.Add(Net.Key(a));
+            foreach (IPAddress a in Resolved(peer)) set.Add(Net.Key(a));
+            return set;
+        }
+
+        // Matches the far end of an MWB connection to a PC in the layout, or returns null.
+        public string Match(string address, MwbSettings s, ref Dictionary<string, string> neighbors, out string how)
+        {
+            foreach (string p in s.Peers)
+                if (Known(p, s).Contains(address)) { how = "by address"; return p; }
+
+            // Same network card as one of the PC's known addresses (e.g. its IPv6 address).
+            if (neighbors == null) neighbors = Net.NeighborMacs();
+            string mac;
+            if (neighbors.TryGetValue(address, out mac))
+            {
+                foreach (string p in s.Peers)
+                {
+                    HashSet<string> known;
+                    if (!macs.TryGetValue(p, out known)) { known = new HashSet<string>(); macs[p] = known; }
+                    foreach (string k in Known(p, s)) { string m; if (neighbors.TryGetValue(k, out m)) known.Add(m); }
+                    if (known.Contains(mac)) { how = "by network card"; return p; }
+                }
+            }
+
+            if (s.Peers.Count == 1) { how = "the only other PC"; return s.Peers[0]; }
+            how = null;
+            return null;
+        }
+
+        List<IPAddress> Resolved(string peer)
+        {
+            DnsEntry e;
+            if (!dns.TryGetValue(peer, out e)) { e = new DnsEntry(); dns[peer] = e; }
+            if (blocking)
+            {
+                if (e.At == DateTime.MinValue)
+                {
+                    try { e.Addresses = Dns.GetHostAddresses(peer).ToList(); } catch { }
+                    e.At = DateTime.UtcNow;
+                }
+                return e.Addresses;
+            }
+
+            // Name lookups can be slow (seconds through a VPN's DNS), so they run in the background.
+            if (e.Pending != null && e.Pending.IsCompleted)
+            {
+                if (e.Pending.Status == TaskStatus.RanToCompletion)
+                    e.Addresses = e.Pending.Result.OrderBy(a => a.AddressFamily == AddressFamily.InterNetwork ? 0 : 1).ToList();
+                else { var ignored = e.Pending.Exception; }
+                e.Pending = null;
+                e.At = DateTime.UtcNow;
+            }
+            double age = (DateTime.UtcNow - e.At).TotalSeconds;
+            if (e.Pending == null && (age > Config.DnsRefreshSec || (e.Addresses.Count == 0 && age > 30)))
+            {
+                try { e.Pending = Dns.GetHostAddressesAsync(peer); } catch { e.At = DateTime.UtcNow; }
+            }
+            return e.Addresses;
+        }
+    }
+
     sealed class Keeper
     {
         readonly object gate = new object();
         readonly Dictionary<string, PeerState> peers = new Dictionary<string, PeerState>(StringComparer.OrdinalIgnoreCase);
-        readonly Dictionary<string, DnsEntry> dns = new Dictionary<string, DnsEntry>(StringComparer.OrdinalIgnoreCase);
+        readonly PeerBook book = new PeerBook(false);
+        readonly HashSet<string> loggedUnmatched = new HashSet<string>();
         readonly Random random = new Random();
         readonly AutoResetEvent wake = new AutoResetEvent(false);
 
@@ -359,7 +428,6 @@ namespace MwbKeepalive
         volatile bool stopRequested;
         volatile bool manualReconnect;
         string lastProblem = "";
-        DateTime? pipeFailSince;
         DateTime reconnectingUntil = DateTime.MinValue;
 
         DateTime lastTick = DateTime.UtcNow;
@@ -424,27 +492,9 @@ namespace MwbKeepalive
 
             if (!mwbRunning || (now - lastProcessCheck).TotalSeconds >= Config.ProcessCheckSec) CheckMwbProcess(now);
             if (!mwbRunning) { SetProblem("Mouse Without Borders is not running", Overall.Problem); Pause(3000); return; }
-
-            Dictionary<string, int> states;
-            try
-            {
-                states = Mwb.GetStates();
-            }
-            catch (Exception e)
-            {
-                // Not running any more, or just busy (MWB reconnecting / PowerToys Settings open)?
-                CheckMwbProcess(now);
-                if (!mwbRunning) { SetProblem("Mouse Without Borders is not running", Overall.Problem); return; }
-                if (!pipeFailSince.HasValue) pipeFailSince = now;
-                foreach (PeerState p in peers.Values) p.LastActivity = now;
-                if ((now - pipeFailSince.Value).TotalSeconds > Config.PipeBusyMaxSec)
-                    SetProblem("Cannot read MWB state (" + e.Message + ")", Overall.Problem);
-                return;
-            }
-            pipeFailSince = null;
             SetProblem("", Overall.Connected);
 
-            int osLinks = Net.MwbLinkCount(s.MessagePort);
+            Dictionary<string, PeerLinks> seen = Observe(s);
             bool resumeNow = resumeAt.HasValue && now >= resumeAt.Value;
             bool mwbFresh = (now - mwbSeenAt).TotalSeconds < Config.StartupGraceSec;
             var wanted = new List<string>();
@@ -453,30 +503,35 @@ namespace MwbKeepalive
             {
                 PeerState ps;
                 if (!peers.TryGetValue(peer, out ps)) { ps = new PeerState(now); peers[peer] = ps; }
+                PeerLinks pl = seen[peer];
 
-                int code;
-                if (!states.TryGetValue(peer, out code)) code = 0;
-                ps.LastCode = code;
-                // MWB can report "Connected" for a link the OS has already dropped.
-                bool connected = code == Config.ConnectedCode && osLinks > 0;
+                // After a drop, a new connection counts once it is seen twice in a row: the
+                // other PC's keepalive "knocks" on this PC's MWB port for a split second.
+                bool connected = pl.Up > 0 && (ps.Connected != false || ps.LinkLastTick);
+                ps.LinkLastTick = pl.Up > 0;
+                ps.Unclear = pl.Up == 0 && pl.Unclear;
 
                 if (ps.Connected != connected)
                 {
                     if (connected) Log.Write(peer + " connected.");
-                    else if (ps.Connected.HasValue) Log.Write(string.Format("{0} disconnected (MWB status: {1}, OS links: {2}).", peer, Config.StatusName(code), osLinks));
+                    else if (ps.Connected.HasValue) Log.Write(peer + " disconnected.");
                     ps.Connected = connected;
                     ps.Since = now;
                     ps.LastActivity = now;
                     if (connected) { ps.Backoff = 0; ps.NextTrigger = DateTime.MinValue; ps.Reachable = true; }
                 }
 
-                // Resolving / Connecting / Handshaking = MWB is working on it right now.
-                if (code >= 1 && code <= 3)
+                // MWB is dialing that PC right now - let it finish.
+                if (pl.Dialing > 0)
                 {
                     if (!ps.InProgressSince.HasValue) ps.InProgressSince = now;
                     if ((now - ps.InProgressSince.Value).TotalSeconds < Config.InProgressMaxSec) ps.LastActivity = now;
                 }
                 else ps.InProgressSince = null;
+
+                // There is an MWB connection this program can't tell apart: don't risk
+                // resetting a working connection.
+                if (ps.Unclear) { ps.LastActivity = now; continue; }
 
                 if (connected && !resumeNow) continue;
 
@@ -490,7 +545,7 @@ namespace MwbKeepalive
                 }
 
                 ps.LastProbe = now;
-                List<IPAddress> addresses = PeerAddresses(peer, s);
+                List<IPAddress> addresses = book.KnockAddresses(peer, s);
                 if (addresses.Count == 0) continue; // name not resolved yet
 
                 bool reachable = Net.Knock(addresses, s.MessagePort);
@@ -520,16 +575,33 @@ namespace MwbKeepalive
             List<string> still = wanted;
             if (!resumeNow)
             {
-                try
-                {
-                    Dictionary<string, int> again = Mwb.GetStates();
-                    int links = Net.MwbLinkCount(s.MessagePort);
-                    still = wanted.Where(p => { int c; return !(again.TryGetValue(p, out c) && c == Config.ConnectedCode && links > 0); }).ToList();
-                }
-                catch { }
+                Dictionary<string, PeerLinks> again = Observe(s);
+                still = wanted.Where(p => again[p].Up == 0 && !again[p].Unclear).ToList();
             }
             if (still.Count > 0) TriggerReconnect("for: " + string.Join(", ", still), still);
             PublishPeers(s);
+        }
+
+        // MWB's connections per PC in the layout, from Windows' connection list.
+        Dictionary<string, PeerLinks> Observe(MwbSettings s)
+        {
+            var result = new Dictionary<string, PeerLinks>(StringComparer.OrdinalIgnoreCase);
+            foreach (string p in s.Peers) result[p] = new PeerLinks();
+            Dictionary<string, string> neighbors = null;
+            bool unmatched = false;
+            foreach (Link link in Net.MwbLinks(s.MessagePort))
+            {
+                string how;
+                string peer = book.Match(link.Address, s, ref neighbors, out how);
+                if (peer != null) { if (link.Up) result[peer].Up++; else result[peer].Dialing++; continue; }
+                if (!link.Up) continue;
+                unmatched = true;
+                if (loggedUnmatched.Add(link.Address))
+                    Log.Write("An MWB connection with " + link.Address + " doesn't match any PC's IP mapping or name - PCs without a connection of their own are left alone while it lasts.");
+            }
+            if (unmatched)
+                foreach (PeerLinks pl in result.Values) if (pl.Up == 0) pl.Unclear = true;
+            return result;
         }
 
         void TriggerReconnect(string why, List<string> forPeers)
@@ -554,30 +626,6 @@ namespace MwbKeepalive
             Pause(3000);
         }
 
-        List<IPAddress> PeerAddresses(string peer, MwbSettings s)
-        {
-            List<IPAddress> mapped;
-            if (s.Map.TryGetValue(peer, out mapped)) return mapped;
-
-            // No IP mapping: resolve the name in the background (it can be slow) and cache it.
-            DnsEntry e;
-            if (!dns.TryGetValue(peer, out e)) { e = new DnsEntry(); dns[peer] = e; }
-            if (e.Pending != null && e.Pending.IsCompleted)
-            {
-                if (e.Pending.Status == TaskStatus.RanToCompletion)
-                    e.Addresses = e.Pending.Result.OrderBy(a => a.AddressFamily == AddressFamily.InterNetwork ? 0 : 1).ToList();
-                else { var ignored = e.Pending.Exception; }
-                e.Pending = null;
-                e.At = DateTime.UtcNow;
-            }
-            double age = (DateTime.UtcNow - e.At).TotalSeconds;
-            if (e.Pending == null && (age > Config.DnsRefreshSec || (e.Addresses.Count == 0 && age > 30)))
-            {
-                try { e.Pending = Dns.GetHostAddressesAsync(peer); } catch { e.At = DateTime.UtcNow; }
-            }
-            return e.Addresses;
-        }
-
         void SetProblem(string text, Overall state)
         {
             if (text != lastProblem)
@@ -600,9 +648,10 @@ namespace MwbKeepalive
                 if (!peers.TryGetValue(peer, out ps)) continue;
                 string text;
                 if (ps.Connected == true) { text = "connected"; connected++; }
+                else if (ps.Unclear) { text = "probably connected"; connected++; }
                 else if (ps.Reachable == false) { text = "off or unreachable"; offline++; }
-                else if (reconnecting || (ps.LastCode >= 1 && ps.LastCode <= 3)) { text = "reconnecting..."; trying++; }
-                else { text = "disconnected (" + Config.StatusName(ps.LastCode) + ")"; trying++; }
+                else if (reconnecting || ps.InProgressSince.HasValue) { text = "reconnecting..."; trying++; }
+                else { text = "disconnected"; trying++; }
                 snap.Peers.Add(new PeerView { Name = peer, Text = text });
             }
 
@@ -910,25 +959,29 @@ namespace MwbKeepalive
 
             Console.WriteLine(string.Format("This PC: {0}   MWB running: {1}   MWB port: {2}",
                 Environment.MachineName, Mwb.ProcessIds().Length > 0, s.MessagePort));
-            var states = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-            try { states = Mwb.GetStates(); }
-            catch (Exception e) { Console.WriteLine("Could not ask MWB for its state: " + e.Message); }
-            Console.WriteLine("OS-level MWB connections: " + Net.MwbLinkCount(s.MessagePort));
+
+            var book = new PeerBook(true);
+            var up = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, string> neighbors = null;
+            List<Link> links = Net.MwbLinks(s.MessagePort);
+            Console.WriteLine("MWB connections in Windows' connection list: " + links.Count(l => l.Up));
+            foreach (Link link in links)
+            {
+                string how;
+                string peer = book.Match(link.Address, s, ref neighbors, out how);
+                if (link.Up && peer != null) up[peer] = (up.ContainsKey(peer) ? up[peer] : 0) + 1;
+                Console.WriteLine(string.Format("  {0,-40} {1,-11} {2}", link.Address, link.Up ? "established" : "dialing",
+                    peer != null ? peer + " (" + how + ")" : "no matching PC"));
+            }
 
             foreach (string peer in s.Peers)
             {
-                int code;
-                if (!states.TryGetValue(peer, out code)) code = 0;
-                List<IPAddress> addresses;
-                string via = "IP mapping";
-                if (!s.Map.TryGetValue(peer, out addresses))
-                {
-                    via = "name lookup";
-                    try { addresses = Dns.GetHostAddresses(peer).ToList(); } catch { addresses = new List<IPAddress>(); }
-                }
+                List<IPAddress> addresses = book.KnockAddresses(peer, s);
+                string via = s.Map.ContainsKey(peer) ? "IP mapping" : "name lookup";
                 bool reachable = addresses.Count > 0 && Net.Knock(addresses, s.MessagePort);
-                Console.WriteLine(string.Format("  {0,-16} MWB: {1,-12} reachable: {2,-5} via {3} {4}",
-                    peer, Config.StatusName(code), reachable, via, string.Join(", ", addresses.Select(a => a.ToString()))));
+                Console.WriteLine(string.Format("  {0,-16} {1,-13} reachable: {2,-5} via {3} {4}",
+                    peer, up.ContainsKey(peer) ? "connected" : "not connected", reachable, via,
+                    string.Join(", ", addresses.Select(a => a.ToString()))));
             }
 
             Console.WriteLine("MWB Keepalive: " + (IsRunning() ? "running (tray icon)" : "not running"));
